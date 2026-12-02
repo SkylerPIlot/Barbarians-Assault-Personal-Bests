@@ -26,6 +26,8 @@
 package com.BaPB;
 
 import com.google.inject.Provides;
+import com.google.gson.Gson;
+import com.google.gson.JsonParseException;
 import java.io.*;
 import java.time.Instant;
 import java.util.concurrent.ScheduledExecutorService;
@@ -75,6 +77,13 @@ public class BaPBPlugin extends Plugin
 	private volatile double currentpb; //This is to load overall pb
 	private volatile double rolecurrentpb; //This is to load role specific pb's and gets set when the role is determined
 	private static final String BA_COMMAND_STRING = "!ba";
+	// Keep each BA time separate in RuneLite's generic chat value store.
+	private static final String BA_CHAT_KEY_PREFIX = "ba:";
+	private static final String RECENT_RUN_CONFIG_KEY = "recentRun";
+	private static final String RECENT_RUN_CHAT_KEY = BA_CHAT_KEY_PREFIX + "recentRun";
+
+	@Inject
+	private Gson gson;
 
     // Constants for role-specific widget group IDs
     private static final int BA_ATTACKER_GROUP_ID = 485;
@@ -169,7 +178,6 @@ public class BaPBPlugin extends Plugin
 		fw = new FileWriter(logFile, true);
 		bw = new BufferedWriter(fw);
 		out = new PrintWriter(bw);
-		//configManager.setRSProfileConfiguration("BaPB", "Recent", roleToDouble("Leech " + "Defender"));
 
 		chatCommandManager.registerCommandAsync(BA_COMMAND_STRING, this::baLookup, this::baSubmit);
 		scanning = false;
@@ -236,11 +244,8 @@ public class BaPBPlugin extends Plugin
 						configManager.setRSProfileConfiguration("BaPB", "Barbarian Assault", roundSeconds);
 						log.debug("Personal best of: {} saved in Barbarian Assault",roundSeconds);
 					}
-					//log.info(round_role);
-					//log.info(String.valueOf(gameTime.getPBTime()));
-					//log.info(String.valueOf(roleToDouble(round_role)));
-					//log.info(String.valueOf((gameTime.getPBTime() + roleToDouble(round_role))));
-					configManager.setRSProfileConfiguration("BaPB", "Recent", (roundSeconds + roleToDouble(round_role)));
+					configManager.setRSProfileConfiguration("BaPB", RECENT_RUN_CONFIG_KEY,
+						gson.toJson(new RecentRun(roundSeconds, round_role)));
 					if(config.Logging())
 					{
 						str
@@ -448,7 +453,6 @@ public class BaPBPlugin extends Plugin
 				}
 				//log.info(round_role);
 				//log.info(String.valueOf(gameTime.getPBTime()));
-				//log.info(String.valueOf(roleToDouble(round_role)));
 			}
         }
     }
@@ -736,9 +740,8 @@ public class BaPBPlugin extends Plugin
 		return String.format("%d:%02d.%d", minutes, seconds, tenths);
 	}
 
-	void recentLookup(ChatMessage chatMessage, String message){
+	void recentLookup(ChatMessage chatMessage){
 		ChatMessageType type = chatMessage.getType();
-		String search = message.substring(BA_COMMAND_STRING.length() + 1);
 		final String player;
 		if (type.equals(ChatMessageType.PRIVATECHATOUT))
 		{
@@ -749,52 +752,28 @@ public class BaPBPlugin extends Plugin
 			player = Text.removeTags(chatMessage.getName())
 				.replace('\u00A0', ' ');
 		}
-
-
-
-
-		net.runelite.http.api.chat.Task task;
-		final double BaPb;
+		final RecentRun recentRun;
 		try
 		{
-			BaPb = chatClient.getPb(player, "Recent");
+			recentRun = chatClient.get(player, RECENT_RUN_CHAT_KEY, RecentRun.class);
 		}
-		catch (IOException ex)
+		catch (IOException | JsonParseException ex)
 		{
-			log.debug("unable to retrieve PB", ex);
+			log.debug("unable to retrieve recent run", ex);
 			return;
 		}
-        // fractional part (0.xxx)
-        double fractional = BaPb - Math.floor(BaPb);
-
-        // compute tenths for time
-        // add a tiny epsilon to guard against floating-point imprecision
-        int tenths = (int) Math.floor(fractional * 10.0 + 1e-9);
-
-        // compute the 0.0xx value for role: subtract the tenths from fractional
-        double decimalPartForRole = fractional - (tenths / 10.0);
-
-        // round to 3 decimals
-        decimalPartForRole = Math.round(decimalPartForRole * 1000.0) / 1000.0;
-        if (decimalPartForRole < 0) decimalPartForRole = 0.0;
-
-        // pass the 0.0xx version into role encoder
-        String role = doubleToRole(decimalPartForRole);
-
-        // Format time as mm:ss.d (using tenths), tiny epsilon to guard against floating-point imprecision
-        int totalSeconds = (int) Math.floor(BaPb + 1e-9);
-        int minutes = totalSeconds / 60;
-        int seconds = totalSeconds % 60;
-
-        final String time = String.format("%d:%02d.%d", minutes, seconds, tenths);
+		if (recentRun == null || !recentRun.isValid())
+		{
+			return;
+		}
 		String response = new ChatMessageBuilder()
 			.append(ChatColorType.HIGHLIGHT)
 			.append("Recent ")
 			.append(ChatColorType.NORMAL)
-			.append(role)
+			.append(recentRun.getRole())
 			.append(" run: ")
 			.append(ChatColorType.HIGHLIGHT)
-			.append(time)
+			.append(formatRoundTime(recentRun.getTime()))
 			.build();
 
 		log.debug("Setting response {}", response);
@@ -822,15 +801,14 @@ public class BaPBPlugin extends Plugin
 		search = longBossName(search);
 
 		if("Recent".equals(search)){
-			recentLookup(chatMessage, message);
+			recentLookup(chatMessage);
 			return;
 		}
 
-		net.runelite.http.api.chat.Task task;
 		final double BaPb;
 		try
 		{
-			BaPb = chatClient.getPb(player, search);
+			BaPb = chatClient.get(player, BA_CHAT_KEY_PREFIX + search);
 		}
 		catch (IOException ex)
 		{
@@ -864,6 +842,10 @@ public class BaPBPlugin extends Plugin
 	{
 		int idx = value.indexOf(' ');
 		final String boss = longBossName(value.substring(idx + 1));
+		if ("Recent".equals(boss))
+		{
+			return recentSubmit(chatInput);
+		}
 		final boolean syncPbs = config.SyncPbs() && service.supportsPersonalBest(boss);
 		final double profilePb = syncPbs ? 0.0 :
 			configManager.getRSProfileConfiguration("BaPB", boss, double.class);
@@ -885,7 +867,7 @@ public class BaPBPlugin extends Plugin
 					return;
 				}
 
-				chatClient.submitPb(playerName, boss, pb);
+				chatClient.submit(playerName, BA_CHAT_KEY_PREFIX + boss, pb);
 			}
 			catch (Exception ex)
 			{
@@ -900,6 +882,43 @@ public class BaPBPlugin extends Plugin
 		return true;
 	}
 
+	private boolean recentSubmit(ChatInput chatInput)
+	{
+		final RecentRun recentRun;
+		try
+		{
+			String json = configManager.getRSProfileConfiguration("BaPB", RECENT_RUN_CONFIG_KEY, String.class);
+			recentRun = gson.fromJson(json, RecentRun.class);
+		}
+		catch (JsonParseException ex)
+		{
+			log.warn("unable to load recent run", ex);
+			return false;
+		}
+		if (recentRun == null || !recentRun.isValid())
+		{
+			return false;
+		}
+
+		final String playerName = client.getLocalPlayer().getName();
+		executor.execute(() ->
+		{
+			try
+			{
+				chatClient.submit(playerName, RECENT_RUN_CHAT_KEY, recentRun);
+			}
+			catch (IOException ex)
+			{
+				log.warn("unable to submit recent run", ex);
+			}
+			finally
+			{
+				chatInput.resume();
+			}
+		});
+		return true;
+	}
+
 	private String IDfinder(int roleID){
 		if (roleID == attackerIcon) return "Attacker";
 		if (roleID == defenderIcon) return "Defender";
@@ -907,43 +926,6 @@ public class BaPBPlugin extends Plugin
 		if (roleID == healerIcon) return "Healer";
 		return "";
 	}
-
-	private String doubleToRole(double time){
-        if(time == .01) return "Attacker";
-		if(time == .02) return "Defender";
-		if(time == .03) return "Collector";
-		if(time == .04) return "Healer";
-		if(time == .05) return "Leech Attacker";
-		if(time == .06) return "Leech Defender";
-		if(time == .07) return "Leech Collector";
-		if(time == .08) return "Leech Healer";
-		if(time == .09) return "Main Attacker";
-        if(time == .091) return "DH Attacker";
-        if(time == .092) return "DH 2nd Healer";
-        if(time == .093) return "DH Main Healer";
-        if(time == .094) return "DH Collector";
-        if(time == .095) return "DH Defender";
-		return "Please relaunch client and do another run to fix this bug";
-	}
-
-    private double roleToDouble(String role){
-        if(role.equals("Attacker")) return .01;
-        if(role.equals("Defender")) return .02;
-        if(role.equals("Collector")) return .03;
-        if(role.equals("Healer")) return .04;
-        if(role.equals("Leech Attacker")) return .05;
-        if(role.equals("Leech Defender")) return .06;
-        if(role.equals("Leech Collector")) return .07;
-        if(role.equals("Leech Healer")) return .08;
-        if(role.equals("Main Attacker")) return .09;
-        if(role.equals("DH Attacker")) return .091;
-        if(role.equals("DH 2nd Healer")) return .092;
-        if(role.equals("DH Main Healer")) return .093;
-        if(role.equals("DH Collector")) return .094;
-        if(role.equals("DH Defender")) return .095;
-        return .00;
-    }
-
 
 	private static String longBossName(String boss)
 	{
